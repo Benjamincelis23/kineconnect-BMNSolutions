@@ -614,11 +614,12 @@ class PerfilViewSet(viewsets.ReadOnlyModelViewSet):
 
         user = serializer.save()
         password_temporal = getattr(user, '_password_temporal', '')
+        rut_registrado = getattr(user, '_rut_registrado', None) or getattr(getattr(user, 'perfil', None), 'rut', '')
 
         return Response({
             "mensaje": "Paciente registrado con éxito directamente.",
             "usuario_id": user.id,
-            "rut": user.perfil.rut,
+            "rut": rut_registrado,
             "username": user.username,
             "password_temporal": password_temporal,
         }, status=status.HTTP_201_CREATED)
@@ -702,6 +703,7 @@ class PautaViewSet(viewsets.ModelViewSet):
         instance = serializer.save()
 
         return Response(PautaDetailSerializer(instance, context={'request': request}).data)
+
     def perform_destroy(self, instance):
         user = self.request.user
         if not _es_admin(user) and instance.kinesiologo_id and instance.kinesiologo_id != user.id:

@@ -1,15 +1,20 @@
+import logging
 import re
 import secrets
 import string
 from datetime import timedelta
+
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import Perfil, Ejercicio, Pauta, PautaEjercicio, RegistroFeedback
+
 from .emails import enviar_credenciales_en_segundo_plano
+from .models import Ejercicio, Pauta, PautaEjercicio, Perfil, RegistroFeedback
+
+logger = logging.getLogger(__name__)
 
 
 def _resolver_url_cloudinary_video(valor_campo, request=None):
@@ -86,7 +91,7 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
     first_name = serializers.CharField(max_length=150, required=True)
     last_name = serializers.CharField(max_length=150, required=True)
     email = serializers.EmailField(required=False, allow_blank=True)
-    rut = serializers.CharField(max_length=12, required=True)
+    rut = serializers.CharField(max_length=15, required=True)
 
     class Meta:
         model = User
@@ -94,10 +99,10 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
 
     def validate_rut(self, value):
         rut_valido = validar_rut_chileno(value)
-        if Perfil.objects.filter(rut=rut_valido).exists():
+        if Perfil.objects.filter(rut__iexact=rut_valido).exists():
             raise serializers.ValidationError("Este RUT ya se encuentra registrado en el sistema.")
         username = rut_valido.replace('-', '').replace('.', '').upper()
-        if User.objects.filter(username=username).exists():
+        if User.objects.filter(username__iexact=username).exists():
             raise serializers.ValidationError("Ya existe una cuenta de usuario asociada a este RUT.")
         return rut_valido
 
@@ -108,30 +113,40 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
         username = rut.replace('-', '').replace('.', '').upper()
         alfabeto = string.ascii_letters + string.digits
         password_temporal = ''.join(secrets.choice(alfabeto) for _ in range(10))
-        correo_paciente = validated_data.get('email', '')
+        correo_paciente = (validated_data.get('email') or '').strip()
 
-        with transaction.atomic():
-            user = User.objects.create_user(
-                username=username,
-                first_name=validated_data.get('first_name', ''),
-                last_name=validated_data.get('last_name', ''),
-                email=correo_paciente,
-                password=password_temporal,
-            )
-            Perfil.objects.update_or_create(
-                user=user,
-                defaults={
-                    'rut': rut,
-                    'rol': 'PACIENTE',
-                    'kinesiologo_asignado': kinesiologo,
-                },
-            )
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(
+                    username=username,
+                    first_name=validated_data.get('first_name', '').strip(),
+                    last_name=validated_data.get('last_name', '').strip(),
+                    email=correo_paciente,
+                    password=password_temporal,
+                )
+                perfil, _ = Perfil.objects.update_or_create(
+                    user=user,
+                    defaults={
+                        'rut': rut,
+                        'rol': 'PACIENTE',
+                        'kinesiologo_asignado': kinesiologo,
+                    },
+                )
+        except IntegrityError:
+            raise serializers.ValidationError({
+                "rut": "No se pudo registrar el paciente porque el RUT o usuario ya existe."
+            })
+
         user._password_temporal = password_temporal
+        user._rut_registrado = perfil.rut
 
         if correo_paciente:
-            enviar_credenciales_en_segundo_plano(
-                correo_paciente, user.get_full_name(), username, password_temporal
-            )
+            try:
+                enviar_credenciales_en_segundo_plano(
+                    correo_paciente, user.get_full_name(), username, password_temporal
+                )
+            except Exception:
+                logger.exception("Paciente %s creado, pero falló el envío de credenciales por correo.", username)
 
         return user
 
