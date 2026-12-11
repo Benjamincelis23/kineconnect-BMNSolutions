@@ -1,6 +1,6 @@
-from django.db import models
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
+from django.db import models
 
 
 class SolicitudRegistro(models.Model):
@@ -32,6 +32,7 @@ class Perfil(models.Model):
     kinesiologo_asignado = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True, related_name='mis_pacientes'
     )
+    debe_cambiar_password = models.BooleanField(default=True)
 
     def __str__(self):
         return f"{self.user.get_full_name() or self.user.username} - {self.rol}"
@@ -124,8 +125,10 @@ class PautaEjercicio(models.Model):
     repeticiones = models.PositiveIntegerField(default=10)
     unidad_medida = models.CharField(max_length=10, choices=UNIDADES, default='REPS')
     tiempo_descanso_segundos = models.PositiveIntegerField(default=60)
+
     def __str__(self):
         return f"{self.ejercicio.nombre} ({self.series}x{self.repeticiones})"
+
 
 class RegistroFeedback(models.Model):
     pauta = models.ForeignKey(Pauta, on_delete=models.CASCADE, related_name='feedbacks')

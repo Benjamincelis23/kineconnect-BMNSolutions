@@ -3,6 +3,7 @@ import re
 import secrets
 import string
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -73,7 +74,7 @@ def _calcular_dv_modulo11(cuerpo_numerico: str) -> str:
 
 
 def validar_rut_chileno(rut: str) -> str:
-    """Valida y normaliza un RUT chileno con formato XX.XXX.XXX-Y usando Módulo 11."""
+    """Valida y normaliza un RUT chileno con formato XXXXXXXX-Y usando Módulo 11."""
     if not isinstance(rut, str):
         raise serializers.ValidationError("El RUT debe ser un texto válido.")
 
@@ -134,6 +135,7 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
                     'rut': rut,
                     'rol': 'PACIENTE',
                     'kinesiologo_asignado': kinesiologo,
+                    'debe_cambiar_password': True,
                 },
             )
             return user, perfil
@@ -189,7 +191,10 @@ class PerfilSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Perfil
-        fields = ('id', 'user_id', 'user', 'rut', 'rol', 'nombre_completo', 'email', 'kinesiologo_asignado')
+        fields = (
+            'id', 'user_id', 'user', 'rut', 'rol', 'nombre_completo',
+            'email', 'kinesiologo_asignado', 'debe_cambiar_password',
+        )
         read_only_fields = ('rut', 'rol', 'kinesiologo_asignado')
 
     def get_user(self, obj):
@@ -358,6 +363,21 @@ def _calcular_evolucion_clinica(obj):
     }
 
 
+def _verificar_completada_hoy(obj):
+    if getattr(obj, 'es_plantilla', False):
+        return False
+    try:
+        ahora_cl = timezone.now().astimezone(ZoneInfo('America/Santiago'))
+        inicio_dia_cl = ahora_cl.replace(hour=0, minute=0, second=0, microsecond=0)
+        return RegistroFeedback.objects.filter(
+            pauta=obj,
+            completado=True,
+            fecha_ejecucion__gte=inicio_dia_cl,
+        ).exists()
+    except Exception:
+        return False
+
+
 class PautaListSerializer(serializers.ModelSerializer):
     total_ejercicios = serializers.IntegerField(source='ejercicios_detalle.count', read_only=True)
     cantidad_ejercicios = serializers.IntegerField(source='ejercicios_detalle.count', read_only=True)
@@ -374,21 +394,6 @@ class PautaListSerializer(serializers.ModelSerializer):
     completada_hoy = serializers.SerializerMethodField()
     ultima_respuesta_kine = serializers.SerializerMethodField()
 
-    def get_completada_hoy(self, obj):
-        if getattr(obj, 'es_plantilla', False):
-            return False
-        try:
-            from zoneinfo import ZoneInfo
-            ahora_cl = timezone.now().astimezone(ZoneInfo('America/Santiago'))
-            inicio_dia_cl = ahora_cl.replace(hour=0, minute=0, second=0, microsecond=0)
-            return RegistroFeedback.objects.filter(
-                pauta=obj,
-                completado=True,
-                fecha_ejecucion__gte=inicio_dia_cl,
-            ).exists()
-        except Exception:
-            return False
-
     class Meta:
         model = Pauta
         fields = [
@@ -398,6 +403,9 @@ class PautaListSerializer(serializers.ModelSerializer):
             'sesiones_semana', 'sesiones_interrumpidas', 'meta_semanal', 'evolucion_clinica',
             'ultima_respuesta_kine', 'ejercicios_detalle', 'frecuencia_semanal', 'completada_hoy',
         ]
+
+    def get_completada_hoy(self, obj):
+        return _verificar_completada_hoy(obj)
 
     def get_paciente_nombre(self, obj):
         return _nombre_o_username(obj.paciente) if obj.paciente else "Plantilla General"
@@ -441,18 +449,6 @@ class PautaDetailSerializer(serializers.ModelSerializer):
     evolucion_clinica = serializers.SerializerMethodField()
     ultima_respuesta_kine = serializers.SerializerMethodField()
 
-    def get_completada_hoy(self, obj):
-        if getattr(obj, 'es_plantilla', False):
-            return False
-        from zoneinfo import ZoneInfo
-        ahora_cl = timezone.now().astimezone(ZoneInfo('America/Santiago'))
-        inicio_dia_cl = ahora_cl.replace(hour=0, minute=0, second=0, microsecond=0)
-        return RegistroFeedback.objects.filter(
-            pauta=obj,
-            completado=True,
-            fecha_ejecucion__gte=inicio_dia_cl,
-        ).exists()
-
     class Meta:
         model = Pauta
         fields = [
@@ -462,6 +458,9 @@ class PautaDetailSerializer(serializers.ModelSerializer):
             'sesiones_semana', 'sesiones_interrumpidas', 'meta_semanal', 'evolucion_clinica',
             'ultima_respuesta_kine', 'ejercicios', 'ejercicios_detalle',
         ]
+
+    def get_completada_hoy(self, obj):
+        return _verificar_completada_hoy(obj)
 
     def get_paciente_nombre(self, obj):
         return _nombre_o_username(obj.paciente) if obj.paciente else "Plantilla General"
@@ -707,6 +706,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
 
         data = super().validate(attrs)
 
+        perfil = getattr(self.user, 'perfil', None)
         data['token'] = data['access']
         data['access_token'] = data['access']
         data['refresh_token'] = data['refresh']
@@ -717,6 +717,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             'last_name': self.user.last_name,
             'nombre_completo': self.user.get_full_name() or self.user.username,
             'email': self.user.email,
-            'rol': getattr(self.user.perfil, 'rol', 'PACIENTE') if hasattr(self.user, 'perfil') else 'PACIENTE',
+            'rol': getattr(perfil, 'rol', 'PACIENTE'),
+            'debe_cambiar_password': getattr(perfil, 'debe_cambiar_password', False),
         }
         return data
