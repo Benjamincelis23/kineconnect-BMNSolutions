@@ -6,7 +6,8 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import IntegrityError, transaction
+from django.core.management.color import no_style
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
@@ -15,6 +16,18 @@ from .emails import enviar_credenciales_en_segundo_plano
 from .models import Ejercicio, Pauta, PautaEjercicio, Perfil, RegistroFeedback
 
 logger = logging.getLogger(__name__)
+
+
+def _sincronizar_secuencias_usuario_perfil():
+    """Sincroniza secuencias PK de User y Perfil en PostgreSQL si quedaron desfasadas."""
+    try:
+        sequence_sql = connection.ops.sequence_reset_sql(no_style(), [User, Perfil])
+        if sequence_sql:
+            with connection.cursor() as cursor:
+                for sql in sequence_sql:
+                    cursor.execute(sql)
+    except Exception:
+        logger.exception("No se pudieron sincronizar las secuencias de User/Perfil.")
 
 
 def _resolver_url_cloudinary_video(valor_campo, request=None):
@@ -106,6 +119,25 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Ya existe una cuenta de usuario asociada a este RUT.")
         return rut_valido
 
+    def _crear_usuario_y_perfil(self, username, first_name, last_name, email, password_temporal, rut, kinesiologo):
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=username,
+                first_name=first_name,
+                last_name=last_name,
+                email=email,
+                password=password_temporal,
+            )
+            perfil, _ = Perfil.objects.update_or_create(
+                user=user,
+                defaults={
+                    'rut': rut,
+                    'rol': 'PACIENTE',
+                    'kinesiologo_asignado': kinesiologo,
+                },
+            )
+            return user, perfil
+
     def create(self, validated_data):
         rut = validated_data.pop('rut')
         kinesiologo = self.context['request'].user
@@ -114,28 +146,26 @@ class PacienteRegistroSerializer(serializers.ModelSerializer):
         alfabeto = string.ascii_letters + string.digits
         password_temporal = ''.join(secrets.choice(alfabeto) for _ in range(10))
         correo_paciente = (validated_data.get('email') or '').strip()
+        first_name = validated_data.get('first_name', '').strip()
+        last_name = validated_data.get('last_name', '').strip()
 
         try:
-            with transaction.atomic():
-                user = User.objects.create_user(
-                    username=username,
-                    first_name=validated_data.get('first_name', '').strip(),
-                    last_name=validated_data.get('last_name', '').strip(),
-                    email=correo_paciente,
-                    password=password_temporal,
-                )
-                perfil, _ = Perfil.objects.update_or_create(
-                    user=user,
-                    defaults={
-                        'rut': rut,
-                        'rol': 'PACIENTE',
-                        'kinesiologo_asignado': kinesiologo,
-                    },
-                )
-        except IntegrityError:
-            raise serializers.ValidationError({
-                "rut": "No se pudo registrar el paciente porque el RUT o usuario ya existe."
-            })
+            user, perfil = self._crear_usuario_y_perfil(
+                username, first_name, last_name, correo_paciente, password_temporal, rut, kinesiologo
+            )
+        except IntegrityError as e:
+            if 'pkey' in str(e).lower():
+                _sincronizar_secuencias_usuario_perfil()
+                try:
+                    user, perfil = self._crear_usuario_y_perfil(
+                        username, first_name, last_name, correo_paciente, password_temporal, rut, kinesiologo
+                    )
+                except IntegrityError as e2:
+                    logger.exception("Error de integridad tras sincronizar secuencias para %s", username)
+                    raise serializers.ValidationError({"error_bd": str(e2)})
+            else:
+                logger.exception("Error de integridad al registrar paciente %s", username)
+                raise serializers.ValidationError({"error_bd": str(e)})
 
         user._password_temporal = password_temporal
         user._rut_registrado = perfil.rut
